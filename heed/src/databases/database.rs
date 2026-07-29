@@ -451,11 +451,114 @@ impl<KC, DC, C, CDUP> Database<KC, DC, C, CDUP> {
 
         let mut cursor = RoCursor::new(txn, self.dbi)?;
         let key_bytes: Cow<[u8]> = KC::bytes_encode(key).map_err(Error::Encoding)?;
-        if cursor.move_on_key(&key_bytes)? {
-            Ok(Some(RoIter::new(cursor)))
-        } else {
-            Ok(None)
+        if cursor.move_on_key(&key_bytes)? { Ok(Some(RoIter::new(cursor))) } else { Ok(None) }
+    }
+
+    /// Load all duplicate values for a key from a `DUP_SORT | DUP_FIXED` database
+    /// into a `Vec`, using page-sized batches via `MDB_GET_MULTIPLE` /
+    /// `MDB_NEXT_MULTIPLE`.
+    ///
+    /// For keys with many duplicates this is significantly faster than stepping
+    /// through each value one-by-one with `get_duplicates`.
+    ///
+    /// Returns `None` if the key does not exist.
+    ///
+    /// This method is intended for value types whose decoded form is **owned**
+    /// (e.g. `u32`, `SerdeBincode<T>`), where each value's bytes are decoded
+    /// directly from LMDB memory before the next cursor operation.
+    ///
+    /// ```
+    /// # use std::fs;
+    /// # use std::path::Path;
+    /// # use heed::{DatabaseFlags, EnvOpenOptions};
+    /// use heed::types::*;
+    /// use heed::byteorder::BigEndian;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let env = unsafe { EnvOpenOptions::new()
+    /// #     .map_size(10 * 1024 * 1024) // 10MB
+    /// #     .max_dbs(3000)
+    /// #     .open(dir.path())?
+    /// # };
+    /// type BEU32 = U32<BigEndian>;
+    ///
+    /// let mut wtxn = env.write_txn()?;
+    /// let db = env.database_options()
+    ///     .types::<Str, BEU32>()
+    ///     .flags(DatabaseFlags::DUP_SORT | DatabaseFlags::DUP_FIXED)
+    ///     .name("dup-fixed")
+    ///     .create(&mut wtxn)?;
+    ///
+    /// # db.clear(&mut wtxn)?;
+    /// db.put(&mut wtxn, "hello", &100u32)?;
+    /// db.put(&mut wtxn, "hello", &200u32)?;
+    /// db.put(&mut wtxn, "hello", &300u32)?;
+    /// db.put(&mut wtxn, "world", &400u32)?;
+    ///
+    /// let values = db.get_dup_fixed_vec(&wtxn, "hello")?.expect("key exists");
+    /// assert_eq!(values, vec![100u32, 200u32, 300u32]);
+    ///
+    /// let none = db.get_dup_fixed_vec(&wtxn, "nonexistent")?;
+    /// assert!(none.is_none());
+    ///
+    /// wtxn.commit()?;
+    /// # Ok(()) }
+    /// ```
+    pub fn get_dup_fixed_vec<'a, 'txn>(
+        &self,
+        txn: &'txn RoTxn,
+        key: &'a KC::EItem,
+    ) -> Result<Option<Vec<DC::DItem>>>
+    where
+        KC: BytesEncode<'a>,
+        DC: BytesDecode<'txn>,
+    {
+        assert_eq_env_db_txn!(self, txn);
+
+        let mut cursor = RoCursor::new(txn, self.dbi)?;
+        let key_bytes: Cow<[u8]> = KC::bytes_encode(key).map_err(Error::Encoding)?;
+
+        if !cursor.move_on_key(&key_bytes)? {
+            return Ok(None);
         }
+
+        let count = cursor.count_duplicates()?;
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+
+        // Peek at the first value to determine fixed byte width.
+        let (_key, first) = cursor.current()?.expect("cursor is on a key");
+        let fixed_size = first.len();
+
+        let mut values = Vec::with_capacity(count as usize);
+
+        // Decode the first value directly from LMDB memory.
+        values.push(DC::bytes_decode(first).map_err(Error::Decoding)?);
+
+        // Read remaining values in page-sized MULTIPLE batches.
+        //
+        // LMDB's MDB_NEXT_MULTIPLE returns the ENTIRE sub-page contents
+        // starting from its beginning, not from the current cursor position.
+        // So the first batch re-includes the first value (already decoded
+        // above). We skip it by slicing off the first fixed_size bytes.
+        //
+        // Subsequent batches are clean (different sub-pages), so we decode
+        // them fully.
+        let mut is_first_batch = true;
+        while let Some((_key, data)) = cursor.move_on_next_multiple()? {
+            let rest = if is_first_batch {
+                is_first_batch = false;
+                &data[fixed_size..]
+            } else {
+                data
+            };
+            values.extend(DC::bytes_decode_many(rest, fixed_size).map_err(Error::Decoding)?);
+        }
+
+        debug_assert_eq!(values.len(), count as usize);
+        Ok(Some(values))
     }
 
     /// Retrieves the key/value pair lower than the given one in this database.
@@ -2958,6 +3061,39 @@ mod tests {
         }
 
         assert_eq!(i, range.end - range.start);
+        Ok(())
+    }
+
+    #[test]
+    fn dup_fixed_vec_native_endian() -> Result<()> {
+        type NEU32 = U32<NativeEndian>;
+
+        let dir = tempfile::tempdir()?;
+        let env = unsafe { EnvOpenOptions::new().open(dir.path())? };
+        let mut txn = env.write_txn()?;
+        let db = env
+            .database_options()
+            .types::<NEU32, NEU32>()
+            .flags(DatabaseFlags::DUP_SORT | DatabaseFlags::DUP_FIXED)
+            .create(&mut txn)?;
+
+        // Enough duplicates to span multiple sub-pages, so the bulk path has to
+        // handle more than one `MDB_NEXT_MULTIPLE` batch.
+        let values: Vec<u32> = (0..10_000).collect();
+        for v in &values {
+            db.put(&mut txn, &1u32, v)?;
+        }
+
+        let mut loaded = db.get_dup_fixed_vec(&txn, &1u32)?.expect("key exists");
+        assert_eq!(loaded.len(), values.len());
+
+        // LMDB stores duplicates sorted by their encoded bytes, which does not
+        // match numeric order for native-endian `u32`, so compare as sets.
+        loaded.sort_unstable();
+        assert_eq!(loaded, values);
+
+        assert_eq!(db.get_dup_fixed_vec(&txn, &2u32)?, None);
+
         Ok(())
     }
 }

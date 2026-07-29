@@ -43,6 +43,11 @@ impl BytesDecode<'_> for I8 {
     }
 }
 
+/// Returns whether `O` orders bytes the same way as the host platform.
+fn is_native_endian<O: ByteOrder>() -> bool {
+    O::read_u32(&[0x01, 0x02, 0x03, 0x04]) == u32::from_ne_bytes([0x01, 0x02, 0x03, 0x04])
+}
+
 macro_rules! define_type {
     ($name:ident, $native:ident, $read_method:ident, $write_method:ident) => {
         #[doc = "Encodable version of [`"]
@@ -66,6 +71,41 @@ macro_rules! define_type {
 
             fn bytes_decode(mut bytes: &'_ [u8]) -> Result<Self::DItem, BoxedError> {
                 bytes.$read_method::<O>().map_err(Into::into)
+            }
+
+            fn bytes_decode_many(
+                bytes: &'_ [u8],
+                item_size: usize,
+            ) -> Result<Vec<Self::DItem>, BoxedError> {
+                if is_native_endian::<O>() {
+                    // The in-memory representation of a native-endian integer
+                    // matches its encoded bytes exactly, so the whole run can be
+                    // copied into the buffer in one go and reinterpreted.
+                    assert_eq!(item_size, size_of::<$native>());
+                    let count = bytes.len() / item_size;
+                    let mut out: Vec<$native> = Vec::with_capacity(count);
+                    unsafe {
+                        // SAFETY: `out` was allocated with room for `count`
+                        // elements, and `count * item_size` bytes are copied
+                        // into it below, which equals
+                        // `size_of::<$native>() * count`.
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            out.as_mut_ptr().cast::<u8>(),
+                            count * item_size,
+                        );
+                        // SAFETY: all `count` elements were initialized by the
+                        // copy above.
+                        out.set_len(count);
+                    }
+                    Ok(out)
+                } else {
+                    let mut out = Vec::with_capacity(bytes.len() / item_size);
+                    for chunk in bytes.chunks_exact(item_size) {
+                        out.push(Self::bytes_decode(chunk)?);
+                    }
+                    Ok(out)
+                }
             }
         }
     };

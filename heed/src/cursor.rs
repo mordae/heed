@@ -245,6 +245,34 @@ impl<'txn> RoCursor<'txn> {
             Err(e) => Err(e.into()),
         }
     }
+
+    /// Advance the cursor and return up to a page of duplicate data items.
+    ///
+    /// The data slice contains multiple contiguous fixed-size records.
+    /// Only works on databases opened with `DUP_FIXED`.
+    pub fn move_on_next_multiple(&mut self) -> Result<Option<(&'txn [u8], &'txn [u8])>> {
+        let mut key_val = mem::MaybeUninit::uninit();
+        let mut data_val = mem::MaybeUninit::uninit();
+
+        let result = unsafe {
+            mdb_result(ffi::mdb_cursor_get(
+                self.cursor,
+                key_val.as_mut_ptr(),
+                data_val.as_mut_ptr(),
+                ffi::cursor_op::MDB_NEXT_MULTIPLE,
+            ))
+        };
+
+        match result {
+            Ok(()) => {
+                let key = unsafe { crate::from_val(key_val.assume_init()) };
+                let data = unsafe { crate::from_val(data_val.assume_init()) };
+                Ok(Some((key, data)))
+            }
+            Err(e) if e.not_found() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 impl Drop for RoCursor<'_> {

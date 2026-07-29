@@ -162,6 +162,7 @@ impl<'txn, KC, DC, IM> RoIter<'txn, KC, DC, IM> {
     /// # use heed::EnvOpenOptions;
     /// use heed::types::*;
     /// use heed::byteorder::BigEndian;
+    /// use heed::DatabaseFlags;
     ///
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let dir = tempfile::tempdir()?;

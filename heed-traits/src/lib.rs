@@ -32,6 +32,24 @@ pub trait BytesDecode<'a> {
 
     /// Decode the given bytes as `DItem`.
     fn bytes_decode(bytes: &'a [u8]) -> Result<Self::DItem, BoxedError>;
+
+    /// Decode a contiguous run of fixed-size items into a `Vec`.
+    ///
+    /// `item_size` is the byte length of each individual item, which must be
+    /// identical for every item in `bytes`. The default implementation decodes
+    /// items one at a time. Types whose in-memory representation matches their
+    /// encoded bytes, such as native-endian integers, may override this with a
+    /// bulk copy to avoid per-item overhead.
+    fn bytes_decode_many(
+        bytes: &'a [u8],
+        item_size: usize,
+    ) -> Result<Vec<Self::DItem>, BoxedError> {
+        let mut out = Vec::with_capacity(bytes.len() / item_size);
+        for chunk in bytes.chunks_exact(item_size) {
+            out.push(Self::bytes_decode(chunk)?);
+        }
+        Ok(out)
+    }
 }
 
 /// Define a custom key comparison function for a database.
